@@ -1,7 +1,9 @@
 // Command ulti: play Ulti against two bots, or simulate bot-only games.
 //
 //	ulti play [-seed N] [-fast]
-//	ulti sim  [-n 200] [-seed 1] [-v 1] [-fast] [-workers 0]
+//	ulti sim  [-n 200] [-seed 1] [-v 1] [-fast] [-workers 0] [-model f]
+//	ulti train [-n 2000] [-batch 100] [-model ulti_model.json] [-fast]
+//	ulti eval [-n 600] [-model ulti_model.json] [-fast]
 package main
 
 import (
@@ -28,13 +30,17 @@ func main() {
 		play(os.Args[2:])
 	case "sim":
 		sim(os.Args[2:])
+	case "train":
+		train(os.Args[2:])
+	case "eval":
+		eval(os.Args[2:])
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Println("Használat:\n  ulti play [-seed N] [-fast]\n  ulti sim [-n 200] [-seed 1] [-v 0] [-fast] [-workers 0]")
+	fmt.Println("Használat:\n  ulti play [-seed N] [-fast] [-model ulti_model.json] [-learn=true]\n  ulti sim [-n 200] [-seed 1] [-v 0] [-fast] [-workers 0] [-model f]\n  ulti train [-n 2000] [-batch 100] [-seed 1] [-model ulti_model.json] [-fast]\n  ulti eval [-n 600] [-seed 99] [-model ulti_model.json] [-fast]")
 	os.Exit(2)
 }
 
@@ -42,14 +48,21 @@ func play(args []string) {
 	fs := flag.NewFlagSet("play", flag.ExitOnError)
 	seed := fs.Int64("seed", time.Now().UnixNano(), "véletlen mag")
 	fast := fs.Bool("fast", false, "gyorsabb, gyengébb botok")
+	modelPath := fs.String("model", defaultModel, "tanult modell fájl (\"\" = nincs)")
+	learn := fs.Bool("learn", true, "a botok tanuljanak a leosztásokból")
 	fs.Parse(args)
 	cfg := bot.DefaultConfig
 	if *fast {
 		cfg = bot.FastConfig
 	}
+	model := loadModel(*modelPath)
 	rng := rand.New(rand.NewSource(*seed))
+	reviewRng := rand.New(rand.NewSource(*seed + 3))
 	human := NewHuman("Te")
-	players := [3]game.Player{human, bot.New("Bot-Anna", *seed+1, cfg), bot.New("Bot-Béla", *seed+2, cfg)}
+	botA, botB := bot.New("Bot-Anna", *seed+1, cfg), bot.New("Bot-Béla", *seed+2, cfg)
+	botA.SetModel(model)
+	botB.SetModel(model)
+	players := [3]game.Player{human, botA, botB}
 	names := [3]string{}
 	for i, p := range players {
 		names[i] = p.Name()
@@ -66,6 +79,16 @@ func play(args []string) {
 		}
 		for i := range total {
 			total[i] += res.Delta[i]
+		}
+		preds := append(append([]bot.Prediction(nil), botA.Predictions()...), botB.Predictions()...)
+		if rv, ok := bot.ReviewDeal(d, preds, d.Holder != 0, reviewSamples, reviewRng); ok {
+			fmt.Println(rv.Verdict(names))
+			if *learn && *modelPath != "" {
+				model.Learn(rv)
+				if err := model.Save(*modelPath); err != nil {
+					fmt.Println("HIBA a modell mentésekor:", err)
+				}
+			}
 		}
 		fmt.Printf("Állás: %s %+d, %s %+d, %s %+d\n", names[0], total[0], names[1], total[1], names[2], total[2])
 		if !human.yesNo("Új leosztás?") {
@@ -87,6 +110,7 @@ type dealStats struct {
 	log                   []string
 	selfRob               int
 	bids                  int
+	review                *bot.Review
 }
 
 func sim(args []string) {
@@ -97,7 +121,9 @@ func sim(args []string) {
 	fast := fs.Bool("fast", false, "gyorsabb, gyengébb botok")
 	workers := fs.Int("workers", 0, "párhuzamos szálak (0 = CPU-k száma)")
 	kontra := fs.Float64("kontra", 0, "kontra küszöb (bukási valószínűség), 0 = alapértelmezett")
+	modelPath := fs.String("model", "", "tanult modell használata (nem frissíti)")
 	fs.Parse(args)
+	model := loadModel(*modelPath)
 	cfg := bot.DefaultConfig
 	if *fast {
 		cfg = bot.FastConfig
@@ -118,7 +144,7 @@ func sim(args []string) {
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				results[i] = runOne(i, *seed, cfg, names, i < *verbose)
+				results[i] = runOne(i, *seed, cfg, names, i < *verbose, [3]*bot.Model{model, model, model}, false)
 			}
 		}()
 	}
@@ -138,12 +164,15 @@ func sim(args []string) {
 	report(results, names, elapsed)
 }
 
-func runOne(i int, seed int64, cfg bot.Config, names [3]string, keepLog bool) dealStats {
+func runOne(i int, seed int64, cfg bot.Config, names [3]string, keepLog bool, models [3]*bot.Model, review bool) dealStats {
 	base := seed*1000003 + int64(i)*7919
 	rng := rand.New(rand.NewSource(base))
 	var players [3]game.Player
+	var bots [3]*bot.Bot
 	for s := 0; s < 3; s++ {
-		players[s] = bot.New(names[s], base+int64(s)+1, cfg)
+		bots[s] = bot.New(names[s], base+int64(s)+1, cfg)
+		bots[s].SetModel(models[s])
+		players[s] = bots[s]
 	}
 	d := &game.Deal{Players: players, Dealer: i % 3}
 	var st dealStats
@@ -182,6 +211,13 @@ func runOne(i int, seed int64, cfg bot.Config, names [3]string, keepLog bool) de
 		}
 		if e := checkInvariants(d); e != nil {
 			st.err = e
+		}
+		if review && st.err == nil {
+			var preds []bot.Prediction
+			for _, b := range bots {
+				preds = append(preds, b.Predictions()...)
+			}
+			st.review, _ = bot.ReviewDeal(d, preds, true, reviewSamples, rand.New(rand.NewSource(base+11)))
 		}
 	}
 	return st

@@ -13,8 +13,14 @@ ulti.exe play                 # you (seat 0) against two bots, Hungarian UI
 ulti.exe play -fast           # weaker but faster bots
 ulti.exe sim -n 500 -seed 1   # bot-only simulation with statistics
 ulti.exe sim -n 20 -v 3       # also print the full log of the first 3 deals
+ulti.exe train -n 3000        # bots play each other and learn (writes ulti_model.json)
+ulti.exe eval -n 1500         # does the model help? duplicate deals, model vs no model
+ulti.exe sim -model ulti_model.json   # simulation with the learned model
 go test ./...                 # rule tests, engine fuzz test, bot tests
 ```
+
+`play` uses and updates `ulti_model.json` by default (`-model ""` turns it off, `-learn=false`
+only uses it). After every deal it prints a short review of the deal.
 
 ## Layout
 
@@ -78,3 +84,31 @@ Additional implementation choices (no rule text covers them):
 - **Kontra / rekontra:** estimated success probability from auction-aware simulations; thresholds
   were calibrated by simulation (kontra at ≥70% estimated failure, parti ≥85%; rekontra at ≥78%).
 - `bot.DefaultConfig` (interactive) and `bot.FastConfig` (large simulations).
+
+## Feedback loop (learning from played deals)
+
+Losing a deal does not mean the bot judged it badly, and winning does not mean it judged
+it well. So the bot does not learn from the raw result. After each deal it reviews the
+bidder's decision with all cards known and splits the result (without kontra) into:
+
+| | Meaning |
+|---|---|
+| **Expected** | the bot's own estimate from its hand when it bid (random opponent hands) |
+| **Fair** | the same fast play-out averaged over many runs on the **real** cards: what the deal was worth |
+| **Actual** | what really happened |
+| Luck = Fair − Expected | how well the hidden cards fell. Zero on average if the bot's picture is right |
+| Play = Actual − Fair | how the real play differed from the estimate's play **on the same cards** (no card luck in it) |
+
+The learned bias is E[Play] + E[Luck]. The play term is learned quickly. The luck term is
+heavily shrunk, because it is mostly noise. So a lost deal with strongly negative luck and
+Play ≈ 0 barely changes anything. Corrections are kept per bid family and per bid (stored
+relative to the bid value, so the piros and normal variants share evidence). They are always
+measured against the **raw** estimate, so they cannot feed on themselves. They are added to the
+bid evaluation (which bid to make, picking up the talon, önrablás, giving up, and the defenders'
+model of what the bidder holds).
+
+The same split calibrates the win probabilities behind kontra / rekontra: predicted P →
+P on the real cards → outcome, per component and per role (bidder / defender).
+
+Code: `bot/learn.go` (model, review), `cmd/ulti/learn.go` (`train`, `eval`).
+

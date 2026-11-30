@@ -36,6 +36,9 @@ type Bot struct {
 	cfg  Config
 
 	planned *choice // decided in ChooseBid / TakeTalon, used by ChooseTrump
+
+	model *Model       // learned corrections (nil: none)
+	preds []Prediction // probability predictions made in the current deal
 }
 
 type choice struct {
@@ -52,10 +55,27 @@ func New(name string, seed int64, cfg Config) *Bot {
 
 func (b *Bot) Name() string { return b.name }
 
+// SetModel makes the bot use (but not update) a learned model.
+func (b *Bot) SetModel(m *Model) { b.model = m }
+
+// Predictions returns the win probabilities the bot used in this deal, for
+// the post-deal review.
+func (b *Bot) Predictions() []Prediction { return b.preds }
+
 func (b *Bot) Notify(e game.Event) {
 	if e.Kind == game.EvDeal {
 		b.planned = nil
+		b.preds = nil
 	}
+}
+
+// record stores the raw estimates for the review and returns them corrected.
+func (b *Bot) record(v *game.View, role int, won [game.NumComponents]float64) [game.NumComponents]float64 {
+	for _, p := range v.Play.Bid.Parts {
+		b.preds = append(b.preds, Prediction{Seat: v.Seat, Role: role, Comp: p.Comp, P: won[p.Comp]})
+		won[p.Comp] = b.model.adjustProb(role, p.Comp, won[p.Comp])
+	}
+	return won
 }
 
 // ---------- announcements ----------
@@ -120,12 +140,18 @@ func annsFor(v *game.View, ps *game.PlayState) []game.Announcement {
 	if ps.TrickNo > 0 {
 		return anns
 	}
-	played := map[int]bool{}
+	// A seat announces just before its first card: skip seats that already
+	// played or announced (the bidder too, if it has not announced yet —
+	// e.g. when deciding whether to give up).
+	done := map[int]bool{}
 	for i := 0; i < ps.TrickN; i++ {
-		played[ps.SeatOfTrickCard(i)] = true
+		done[ps.SeatOfTrickCard(i)] = true
+	}
+	for _, a := range v.Ann {
+		done[a.Seat] = true
 	}
 	for s := 0; s < 3; s++ {
-		if s == ps.Bidder || played[s] {
+		if done[s] {
 			continue
 		}
 		for _, su := range autoAnnounce(ps.Bid, ps.Bidder, s, ps.Trump, ps.Hands[s]) {
@@ -216,7 +242,7 @@ func (b *Bot) plausibleWorld(k *knowledge, v *game.View) ([3]cards.Hand, cards.H
 		hands, talon := sampleWorld(k, v, b.rng)
 		orig := hands[bidder] | k.playedBy[bidder]
 		others := cards.FullDeck &^ orig &^ talon
-		ev := b.evalContract(bidder, orig, talon, others, v.Play.Bid, v.Play.Trump, 6)
+		ev := b.evalContract(bidder, orig, talon, others, v.Play.Bid, v.Play.Trump, 6) + b.model.BidCorrection(v.Play.Bid)
 		if ev > 0 {
 			return hands, talon
 		}
@@ -229,6 +255,7 @@ func (b *Bot) plausibleWorld(k *knowledge, v *game.View) ([3]cards.Hand, cards.H
 
 func (b *Bot) Kontra(v *game.View) []game.Component {
 	won, _ := b.componentOdds(v, 2*b.cfg.PlayWorlds, true)
+	won = b.record(v, RoleDefender, won)
 	var out []game.Component
 	for _, p := range v.Play.Bid.Parts {
 		if v.Kontra[v.Seat][p.Comp] != 1 {
@@ -247,6 +274,7 @@ func (b *Bot) Kontra(v *game.View) []game.Component {
 
 func (b *Bot) Rekontra(v *game.View, defender int) []game.Component {
 	won, _ := b.componentOdds(v, 2*b.cfg.PlayWorlds, false)
+	won = b.record(v, RoleBidder, won)
 	var out []game.Component
 	for _, p := range v.Play.Bid.Parts {
 		if v.Kontra[defender][p.Comp] == 2 && won[p.Comp] >= b.cfg.RekontraProb {
@@ -257,7 +285,9 @@ func (b *Bot) Rekontra(v *game.View, defender int) []game.Component {
 }
 
 func (b *Bot) GiveUp(v *game.View) bool {
-	_, ev := b.componentOdds(v, b.cfg.PlayWorlds, false)
+	won, ev := b.componentOdds(v, b.cfg.PlayWorlds, false)
+	b.record(v, RoleBidder, won)
+	ev += b.model.BidCorrection(v.Play.Bid)
 	cost := -4 * float64(v.Play.Bid.Total())
 	return ev < cost-0.5
 }
@@ -284,13 +314,22 @@ func (b *Bot) ChooseTrump(v *game.View) cards.Suit {
 
 // ---------- auction ----------
 
-// evalContract plays out a contract many times with random opponent hands.
+// evalContract plays out a contract many times with random opponent hands
+// (raw estimate: no learned correction).
 func (b *Bot) evalContract(me int, hand, talon, others cards.Hand, bid *game.Bid, trump cards.Suit, n int) float64 {
+	ev, _ := evalContract(b.rng, me, hand, talon, others, bid, trump, n)
+	return ev
+}
+
+// evalContract returns the bidder's average result and how often each
+// component was won.
+func evalContract(rng *rand.Rand, me int, hand, talon, others cards.Hand, bid *game.Bid, trump cards.Suit, n int) (float64, [game.NumComponents]float64) {
 	oc := others.Cards()
 	o1, o2 := (me+1)%3, (me+2)%3
 	total := 0.0
+	var won [game.NumComponents]float64
 	for i := 0; i < n; i++ {
-		b.rng.Shuffle(len(oc), func(x, y int) { oc[x], oc[y] = oc[y], oc[x] })
+		rng.Shuffle(len(oc), func(x, y int) { oc[x], oc[y] = oc[y], oc[x] })
 		var hands [3]cards.Hand
 		hands[me] = hand
 		hands[o1] = cards.HandOf(oc[:10]...)
@@ -302,11 +341,19 @@ func (b *Bot) evalContract(me int, hand, talon, others cards.Hand, bid *game.Bid
 				anns = append(anns, game.Announcement{Seat: s, Suit: su})
 			}
 		}
-		rollout(&ps, b.rng)
+		rollout(&ps, rng)
 		r := game.Score(&ps, anns, game.NewKontra(), talon)
 		total += float64(r.Delta[me])
+		for c := range won {
+			if r.Comp[c] == game.Won {
+				won[c]++
+			}
+		}
 	}
-	return total / float64(n)
+	for c := range won {
+		won[c] /= float64(n)
+	}
+	return total / float64(n), won
 }
 
 func trumpChoices(bid *game.Bid) []cards.Suit {
@@ -368,7 +415,7 @@ func (b *Bot) bestBid(me int, hand12 cards.Hand, prev *game.Bid, samples int) (c
 	others := cards.FullDeck &^ hand12
 	for i := range cs {
 		h := hand12.Remove(cs[i].discard[0]).Remove(cs[i].discard[1])
-		cs[i].ev = b.evalContract(me, h, cards.HandOf(cs[i].discard[0], cs[i].discard[1]), others, cs[i].bid, cs[i].trump, samples)
+		cs[i].ev = b.evalContract(me, h, cards.HandOf(cs[i].discard[0], cs[i].discard[1]), others, cs[i].bid, cs[i].trump, samples) + b.model.BidCorrection(cs[i].bid)
 	}
 	sort.SliceStable(cs, func(i, j int) bool { return cs[i].ev > cs[j].ev })
 	// Refine the leaders with more samples.
@@ -378,7 +425,7 @@ func (b *Bot) bestBid(me int, hand12 cards.Hand, prev *game.Bid, samples int) (c
 	}
 	for i := 0; i < top; i++ {
 		h := hand12.Remove(cs[i].discard[0]).Remove(cs[i].discard[1])
-		more := b.evalContract(me, h, cards.HandOf(cs[i].discard[0], cs[i].discard[1]), others, cs[i].bid, cs[i].trump, 3*samples)
+		more := b.evalContract(me, h, cards.HandOf(cs[i].discard[0], cs[i].discard[1]), others, cs[i].bid, cs[i].trump, 3*samples) + b.model.BidCorrection(cs[i].bid)
 		cs[i].ev = (cs[i].ev + 3*more) / 4
 	}
 	best := cs[0]
@@ -419,6 +466,7 @@ func (b *Bot) TakeTalon(v *game.View) bool {
 				cur, trump = ev, t
 			}
 		}
+		cur += b.model.BidCorrection(v.Bid)
 		best, ok := b.bestBid(v.Seat, hand12, v.Bid, b.cfg.BidSamples)
 		if ok && best.ev > cur+1 {
 			b.planned = &best
