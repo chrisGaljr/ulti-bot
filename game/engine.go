@@ -351,23 +351,9 @@ func (d *Deal) runPlay() bool {
 	anyKontra := false
 	for i, def := range defs {
 		d.announce(def)
-		comps := d.Players[def].Kontra(d.view(def))
-		var applied []Component
-		for _, c := range comps {
-			if !bid.Has(c) {
-				d.fail(def, "nem létező vállalást kontrázott: %v", c)
-			}
-			if bid.NoTrump {
-				// Individual kontra in színtelen games (§7(5)).
-				if d.Kontra[def][c] == 1 {
-					d.Kontra[def][c] = 2
-					applied = append(applied, c)
-				}
-			} else if d.Kontra[def][c] == 1 {
-				// Kontra counts for both defenders (§7(4)).
-				d.Kontra[defs[0]][c], d.Kontra[defs[1]][c] = 2, 2
-				applied = append(applied, c)
-			}
+		applied, err := ApplyKontra(&d.Kontra, bid, bidder, def, d.Players[def].Kontra(d.view(def)))
+		if err != nil {
+			d.fail(def, "%s", err)
 		}
 		_ = i
 		if len(applied) > 0 {
@@ -378,23 +364,10 @@ func (d *Deal) runPlay() bool {
 	}
 	// Rekontra before the first trick is taken (§7(6)).
 	if anyKontra {
-		targets := defs[:]
-		if !bid.NoTrump {
-			targets = defs[:1] // pair kontra: one rekontra decision covers both
-		}
-		for _, def := range targets {
-			comps := d.Players[bidder].Rekontra(d.view(bidder), def)
-			var applied []Component
-			for _, c := range comps {
-				if d.Kontra[def][c] != 2 {
-					d.fail(bidder, "nem kontrázott vállalást rekontrázott: %v", c)
-				}
-				if bid.NoTrump {
-					d.Kontra[def][c] = 4
-				} else {
-					d.Kontra[defs[0]][c], d.Kontra[defs[1]][c] = 4, 4
-				}
-				applied = append(applied, c)
+		for _, def := range RekontraTargets(bid, bidder) {
+			applied, err := ApplyRekontra(&d.Kontra, bid, bidder, def, d.Players[bidder].Rekontra(d.view(bidder), def))
+			if err != nil {
+				d.fail(bidder, "%s", err)
 			}
 			if len(applied) > 0 {
 				d.emit(Event{Kind: EvRekontra, Seat: bidder, Target: def, Comps: applied})
