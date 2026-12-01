@@ -6,35 +6,36 @@ on:
   pull_request:
     types: [opened, reopened, ready_for_review]
     branches: [main]
-  # Manual re-review: a comment containing "@claude" and "review" on a PR.
+  # Manual re-review: a PR comment containing "@claude review".
   issue_comment:
     types: [created]
   pull_request_review_comment:
     types: [created]
-
-concurrency:
-  group: claude-review-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
 
 jobs:
   review:
     if: |
       (
         github.event_name == 'pull_request' &&
-        !github.event.pull_request.draft
+        !github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository
       ) || (
         github.event_name == 'issue_comment' &&
         github.event.issue.pull_request &&
-        contains(github.event.comment.body, '@claude') &&
-        contains(github.event.comment.body, 'review') &&
+        contains(github.event.comment.body, '@claude review') &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
       ) || (
         github.event_name == 'pull_request_review_comment' &&
         github.event.pull_request.base.ref == 'main' &&
-        contains(github.event.comment.body, '@claude') &&
-        contains(github.event.comment.body, 'review') &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        contains(github.event.comment.body, '@claude review') &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
       )
+    # Job-level (not workflow-level) so that comments which don't pass the `if`
+    # above never cancel a review that is already running.
+    concurrency:
+      group: claude-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -44,24 +45,29 @@ jobs:
       id-token: write
 
     steps:
-      - name: Resolve PR and verify it targets main
+      - name: Resolve PR and verify it targets main and is not from a fork
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
-          base=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json baseRefName -q .baseRefName)
+          read -r base fork < <(gh pr view "$PR_NUMBER" --repo "$REPO" \
+            --json baseRefName,isCrossRepository -q '"\(.baseRefName) \(.isCrossRepository)"')
           echo "number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
-          if [ "$base" = "main" ]; then
-            echo "targets_main=true" >> "$GITHUB_OUTPUT"
-          else
+          if [ "$base" != "main" ]; then
             echo "PR #$PR_NUMBER targets '$base', not 'main' - skipping review."
-            echo "targets_main=false" >> "$GITHUB_OUTPUT"
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+          elif [ "$fork" = "true" ]; then
+            echo "PR #$PR_NUMBER is from a fork - skipping review (untrusted code with secrets)."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: React with 👀 to the triggering comment
-        if: steps.pr.outputs.targets_main == 'true' && github.event_name != 'pull_request'
+        continue-on-error: true
+        if: steps.pr.outputs.proceed == 'true' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -75,20 +81,20 @@ jobs:
           gh api --method POST "$endpoint" -f content=eyes > /dev/null
 
       - name: Checkout PR
-        if: steps.pr.outputs.targets_main == 'true'
-        uses: actions/checkout@v4
+        if: steps.pr.outputs.proceed == 'true'
+        uses: actions/checkout@v5
         with:
           ref: refs/pull/${{ steps.pr.outputs.number }}/head
           fetch-depth: 0
 
       - name: Set up Go (for go vet / gofmt only - no tests are run)
-        if: steps.pr.outputs.targets_main == 'true'
-        uses: actions/setup-go@v5
+        if: steps.pr.outputs.proceed == 'true'
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
 
       - name: Claude review
-        if: steps.pr.outputs.targets_main == 'true'
+        if: steps.pr.outputs.proceed == 'true'
         uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
