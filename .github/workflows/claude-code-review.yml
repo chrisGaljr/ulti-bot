@@ -100,6 +100,7 @@ jobs:
           # The ANTHROPIC_API_KEY secret holds a Claude Code OAuth token, not an API key.
           claude_code_oauth_token: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ github.token }}
+          show_full_output: true  # TEMP: debugging auth
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ steps.pr.outputs.number }}
