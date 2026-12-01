@@ -93,6 +93,24 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: "TEMP diagnostic: check OAuth token"
+        if: steps.pr.outputs.proceed == 'true'
+        continue-on-error: true
+        env:
+          T: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          echo "length=${#T}"
+          [[ "$T" =~ ^[[:space:]] || "$T" =~ [[:space:]]$ ]] && echo "has leading/trailing whitespace" || echo "no surrounding whitespace"
+          [[ "$T" == \"* || "$T" == \'* ]] && echo "starts with a quote" || echo "no leading quote"
+          [[ "$T" == *=* ]] && echo "contains '='" || echo "no '='"
+          [[ "$T" == sk-ant-oat* ]] && echo "looks like Claude Code OAuth token (sk-ant-oat...)" || echo "does NOT start with sk-ant-oat"
+          [[ "$T" == *sk-ant-* ]] && echo "contains sk-ant- somewhere" || echo "no sk-ant- anywhere"
+          curl -sS https://api.anthropic.com/v1/messages \
+            -H "Authorization: Bearer $T" -H "anthropic-version: 2023-06-01" \
+            -H "anthropic-beta: oauth-2025-04-20" -H "content-type: application/json" \
+            -d '{"model":"claude-sonnet-5-5","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' \
+            -w '\nHTTP %{http_code}\n' | jq -c '{type, error}' 2>/dev/null || true
+
       - name: Claude review
         if: steps.pr.outputs.proceed == 'true'
         uses: anthropics/claude-code-action@v1
@@ -100,7 +118,6 @@ jobs:
           # The ANTHROPIC_API_KEY secret holds a Claude Code OAuth token, not an API key.
           claude_code_oauth_token: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ github.token }}
-          show_full_output: true  # TEMP: debugging auth
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ steps.pr.outputs.number }}
