@@ -93,6 +93,27 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # Static analysis runs here, in a step with no secrets, rather than as a tool
+      # Claude can call: `go vet -vettool=<path>` would otherwise let a prompt
+      # injection in PR content run an arbitrary binary next to the OAuth token.
+      - name: Static analysis (go vet / gofmt)
+        id: static
+        if: steps.pr.outputs.proceed == 'true'
+        run: |
+          vet_out=$(go vet ./... 2>&1) && vet_status=0 || vet_status=$?
+          fmt_out=$(gofmt -l . 2>&1) && fmt_status=0 || fmt_status=$?
+          delim="EOF_$(openssl rand -hex 16)"
+          {
+            echo "results<<$delim"
+            echo "go vet ./... (exit $vet_status):"
+            printf '%s\n' "${vet_out:-<no output>}" | head -c 20000
+            echo
+            echo "gofmt -l . (exit $fmt_status):"
+            printf '%s\n' "${fmt_out:-<no output>}" | head -c 20000
+            echo
+            echo "$delim"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Claude review
         if: steps.pr.outputs.proceed == 'true'
         uses: anthropics/claude-code-action@v1
@@ -110,7 +131,12 @@ jobs:
 
             1. Read the PR description and diff (`gh pr view`, `gh pr diff`) and the
                surrounding code needed to understand the change.
-            2. Run static analysis only: `go vet ./...` and `gofmt -l .`.
+            2. Static analysis has already been run for you (you cannot run it
+               yourself). Its results are below:
+
+               ```
+               ${{ steps.static.outputs.results }}
+               ```
             3. Focus on:
                - Potential regressions: changed behavior of existing functions, altered
                  public APIs / exported signatures, changed HTTP routes or JSON shapes,
@@ -129,4 +155,4 @@ jobs:
             Be concise and only report real, actionable problems - no style nitpicks
             beyond what gofmt reports.
           claude_args: |
-            --allowedTools "Read,Glob,Grep,mcp__github_inline_comment__create_inline_comment,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(go vet:*),Bash(gofmt -l:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+            --allowedTools "Read,Glob,Grep,mcp__github_inline_comment__create_inline_comment,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
