@@ -145,11 +145,22 @@ jobs:
                  data races / unsafe concurrent access, resource leaks.
                - Security issues in new input handling (e.g. HTTP endpoints).
                - Anything flagged by go vet / gofmt.
-            4. Post specific issues as inline comments using
-               `mcp__github_inline_comment__create_inline_comment`.
-            5. Post one top-level summary with `gh pr comment` listing findings by
-               severity, with a clear "Regression risk: low / medium / high" verdict.
-               If nothing significant is found, say so briefly.
+            4. Post EVERY finding as its own inline comment on the relevant line(s)
+               of the diff using `mcp__github_inline_comment__create_inline_comment`.
+               One finding per comment. Start each with its severity
+               (**High** / **Medium** / **Low**), then explain the problem and
+               the suggested fix. Prefer inline comments over the summary: the
+               details of a finding belong in its inline comment, not the summary.
+               Only if a finding cannot be tied to any line in the diff (e.g. a
+               caller outside the diff that now breaks), put it in the summary,
+               and say why it is there.
+            5. Then post ONE short top-level summary with `gh pr comment`. Keep it
+               brief: do not repeat the inline findings' explanations. Include
+               only: whether go vet / gofmt reported anything, a count of inline
+               findings by severity, any findings that could not go inline, and a
+               clear "Regression risk: low / medium / high" verdict with a
+               one-sentence reason. If nothing significant is found, say so in one
+               or two sentences.
 
             Be concise and only report real, actionable problems - no style nitpicks
             beyond what gofmt reports.
