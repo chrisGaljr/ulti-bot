@@ -36,6 +36,66 @@ func NewKontra() Kontra {
 	return k
 }
 
+// ApplyKontra applies a defender's kontra on the given components (§7) and
+// returns the components it actually doubled. In trump games the kontra
+// counts for both defenders (§7(4)); in színtelen games it is individual
+// (§7(5)). A component already doubled is skipped.
+func ApplyKontra(k *Kontra, bid *Bid, bidder, def int, comps []Component) ([]Component, error) {
+	defs := Defenders(bidder)
+	if def != defs[0] && def != defs[1] {
+		return nil, fmt.Errorf("csak védő kontrázhat")
+	}
+	var applied []Component
+	for _, c := range comps {
+		if !bid.Has(c) {
+			return nil, fmt.Errorf("nem létező vállalást kontrázott: %v", c)
+		}
+		if k[def][c] != 1 {
+			continue
+		}
+		if bid.NoTrump {
+			k[def][c] = 2
+		} else {
+			k[defs[0]][c], k[defs[1]][c] = 2, 2
+		}
+		applied = append(applied, c)
+	}
+	return applied, nil
+}
+
+// ApplyRekontra applies the bidder's rekontra against defender def (§7(6))
+// and returns the redoubled components. Every component must be kontra'd.
+func ApplyRekontra(k *Kontra, bid *Bid, bidder, def int, comps []Component) ([]Component, error) {
+	defs := Defenders(bidder)
+	if def != defs[0] && def != defs[1] {
+		return nil, fmt.Errorf("rekontra csak védő ellen adható")
+	}
+	var applied []Component
+	for _, c := range comps {
+		if c >= NumComponents || k[def][c] != 2 {
+			return nil, fmt.Errorf("nem kontrázott vállalást rekontrázott: %v", c)
+		}
+		if bid.NoTrump {
+			k[def][c] = 4
+		} else {
+			k[defs[0]][c], k[defs[1]][c] = 4, 4
+		}
+		applied = append(applied, c)
+	}
+	return applied, nil
+}
+
+// RekontraTargets lists the defenders the bidder is asked about: both in
+// színtelen games, only the first in trump games (pair kontra: one rekontra
+// decision covers both).
+func RekontraTargets(bid *Bid, bidder int) []int {
+	defs := Defenders(bidder)
+	if bid.NoTrump {
+		return defs[:]
+	}
+	return defs[:1]
+}
+
 // Line is one settlement item. Delta is per seat and sums to zero.
 type Line struct {
 	Text  string

@@ -1,21 +1,18 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"math"
 	"os"
-	"runtime"
-	"sync"
 	"time"
 
 	"ulti/bot"
+	"ulti/service"
 )
 
-const (
-	defaultModel  = "ulti_model.json"
-	reviewSamples = 64 // play-outs per review estimate
-)
+const defaultModel = "ulti_model.json"
 
 // loadModel loads a model file ("" = no model, nil). Exits on a broken file.
 func loadModel(path string) *bot.Model {
@@ -24,30 +21,10 @@ func loadModel(path string) *bot.Model {
 	}
 	m, err := bot.LoadModel(path)
 	if err != nil {
-		fmt.Println("HIBA a modell betöltésekor:", err)
+		fmt.Println("ERROR loading the model:", err)
 		os.Exit(1)
 	}
 	return m
-}
-
-// parallel runs f(i) for i in [from, to) on the given number of workers.
-func parallel(from, to, workers int, f func(i int)) {
-	var wg sync.WaitGroup
-	jobs := make(chan int)
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range jobs {
-				f(i)
-			}
-		}()
-	}
-	for i := from; i < to; i++ {
-		jobs <- i
-	}
-	close(jobs)
-	wg.Wait()
 }
 
 // train: bots play against each other, every deal is reviewed with all
@@ -55,43 +32,40 @@ func parallel(from, to, workers int, f func(i int)) {
 // batch always plays with a fixed model and learning order is deterministic).
 func train(args []string) {
 	fs := flag.NewFlagSet("train", flag.ExitOnError)
-	n := fs.Int("n", 2000, "leosztások száma")
-	batch := fs.Int("batch", 100, "ennyi leosztásonként tanul és ment")
-	seed := fs.Int64("seed", time.Now().UnixNano()%1000000, "véletlen mag")
-	modelPath := fs.String("model", defaultModel, "modell fájl (\"\" = csak memóriában)")
-	fast := fs.Bool("fast", true, "gyorsabb, gyengébb botok")
-	workers := fs.Int("workers", 0, "párhuzamos szálak (0 = CPU-k száma)")
+	n := fs.Int("n", 2000, "number of deals")
+	batch := fs.Int("batch", 100, "learn and save after this many deals")
+	seed := fs.Int64("seed", time.Now().UnixNano()%1000000, "random seed")
+	modelPath := fs.String("model", defaultModel, "model file (\"\" = in memory only)")
+	fast := fs.Bool("fast", true, "weaker but faster bots")
+	workers := fs.Int("workers", 0, "parallel workers (0 = number of CPUs)")
 	fs.Parse(args)
 	cfg := bot.DefaultConfig
 	if *fast {
 		cfg = bot.FastConfig
 	}
-	if *workers <= 0 {
-		*workers = runtime.NumCPU()
-	}
 	model := loadModel(*modelPath)
 	if model == nil {
 		model = bot.NewModel()
 	}
-	names := [3]string{"Bot-A", "Bot-B", "Bot-C"}
+	names := service.BotNames
 	models := [3]*bot.Model{model, model, model}
-	results := make([]dealStats, *batch)
-	fmt.Printf("Tanítás: %d leosztás, mag %d, modell %q\n", *n, *seed, *modelPath)
-	fmt.Println("  leosztás | felvevő átl. | szerencse átl. (|átl.|) | játék átl. | bukások: ebből pech")
+	results := make([]service.DealResult, *batch)
+	fmt.Printf("Training: %d deals, seed %d, model %q\n", *n, *seed, *modelPath)
+	fmt.Println("     deals |   bidder avg |  luck avg (|avg|)        |   play avg | losses: unlucky")
 	start := time.Now()
 	for from := 0; from < *n; from += *batch {
 		to := min(from+*batch, *n)
-		parallel(from, to, *workers, func(i int) {
-			results[i-from] = runOne(i, *seed, cfg, names, false, models, true)
+		service.Parallel(context.Background(), from, to, *workers, func(i int) {
+			results[i-from] = service.RunDeal(i, *seed, cfg, names, false, models, true)
 		})
 		var cnt, act, luck, absLuck, play, losses, unlucky float64
 		for i := 0; i < to-from; i++ {
 			r := results[i]
-			if r.err != nil {
-				fmt.Printf("HIBA a(z) %d. leosztásban: %v\n", from+i, r.err)
+			if r.Err != nil {
+				fmt.Printf("ERROR in deal %d: %v\n", from+i, r.Err)
 				continue
 			}
-			rv := r.review
+			rv := r.Review
 			if rv == nil {
 				continue
 			}
@@ -110,7 +84,7 @@ func train(args []string) {
 		}
 		if *modelPath != "" {
 			if err := model.Save(*modelPath); err != nil {
-				fmt.Println("HIBA a modell mentésekor:", err)
+				fmt.Println("ERROR saving the model:", err)
 				os.Exit(1)
 			}
 		}
@@ -119,7 +93,7 @@ func train(args []string) {
 				to, act/cnt, luck/cnt, absLuck/cnt, play/cnt, losses, unlucky)
 		}
 	}
-	fmt.Printf("Kész: %v\n\n", time.Since(start).Round(time.Second))
+	fmt.Printf("Done: %v\n\n", time.Since(start).Round(time.Second))
 	for _, l := range model.Summary() {
 		fmt.Println(l)
 	}
@@ -131,43 +105,40 @@ func train(args []string) {
 // difference in that seat's result is averaged.
 func eval(args []string) {
 	fs := flag.NewFlagSet("eval", flag.ExitOnError)
-	n := fs.Int("n", 600, "leosztások száma")
-	seed := fs.Int64("seed", 99, "véletlen mag (lehetőleg ne a tanításé)")
-	modelPath := fs.String("model", defaultModel, "a mérendő modell")
-	fast := fs.Bool("fast", true, "gyorsabb, gyengébb botok")
-	workers := fs.Int("workers", 0, "párhuzamos szálak (0 = CPU-k száma)")
+	n := fs.Int("n", 600, "number of deals")
+	seed := fs.Int64("seed", 99, "random seed (preferably not the training seed)")
+	modelPath := fs.String("model", defaultModel, "the model to evaluate")
+	fast := fs.Bool("fast", true, "weaker but faster bots")
+	workers := fs.Int("workers", 0, "parallel workers (0 = number of CPUs)")
 	fs.Parse(args)
 	cfg := bot.DefaultConfig
 	if *fast {
 		cfg = bot.FastConfig
 	}
-	if *workers <= 0 {
-		*workers = runtime.NumCPU()
-	}
 	model := loadModel(*modelPath)
 	if model == nil {
-		fmt.Println("Adj meg egy modellt: -model fájl")
+		fmt.Println("Give a model to evaluate: -model file")
 		os.Exit(2)
 	}
-	names := [3]string{"Bot-A", "Bot-B", "Bot-C"}
+	names := service.BotNames
 	diff := make([]float64, *n)
 	errs := make([]error, *n)
-	parallel(0, *n, *workers, func(i int) {
+	service.Parallel(context.Background(), 0, *n, *workers, func(i int) {
 		k := i % 3
 		var with [3]*bot.Model
 		with[k] = model
-		a := runOne(i, *seed, cfg, names, false, with, false)
-		b := runOne(i, *seed, cfg, names, false, [3]*bot.Model{}, false)
-		if a.err != nil || b.err != nil {
-			errs[i] = fmt.Errorf("%v / %v", a.err, b.err)
+		a := service.RunDeal(i, *seed, cfg, names, false, with, false)
+		b := service.RunDeal(i, *seed, cfg, names, false, [3]*bot.Model{}, false)
+		if a.Err != nil || b.Err != nil {
+			errs[i] = fmt.Errorf("%v / %v", a.Err, b.Err)
 			return
 		}
-		diff[i] = float64(a.res.Delta[k] - b.res.Delta[k])
+		diff[i] = float64(a.Res.Delta[k] - b.Res.Delta[k])
 	})
 	var cnt, sum, sq, changed float64
 	for i, d := range diff {
 		if errs[i] != nil {
-			fmt.Printf("HIBA a(z) %d. leosztásban: %v\n", i, errs[i])
+			fmt.Printf("ERROR in deal %d: %v\n", i, errs[i])
 			continue
 		}
 		cnt++
@@ -179,8 +150,8 @@ func eval(args []string) {
 	}
 	mean := sum / cnt
 	se := math.Sqrt((sq/cnt - mean*mean) / cnt)
-	fmt.Printf("Modell (%d tanult leosztás) vs. alap bot, %d páros leosztás:\n", model.Deals, int(cnt))
-	fmt.Printf("  eltérő eredmény: %.0f leosztásban\n", changed)
-	fmt.Printf("  átlagos nyereség a modellel: %+.3f pont / leosztás (± %.3f, 95%%: %+.3f … %+.3f)\n",
+	fmt.Printf("Model (%d deals learned) vs. plain bot, %d duplicate deals:\n", model.Deals, int(cnt))
+	fmt.Printf("  different result in %.0f deals\n", changed)
+	fmt.Printf("  average gain with the model: %+.3f points / deal (± %.3f, 95%%: %+.3f … %+.3f)\n",
 		mean, se, mean-1.96*se, mean+1.96*se)
 }
