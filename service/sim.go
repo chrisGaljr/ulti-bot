@@ -45,8 +45,15 @@ type DealResult struct {
 
 // RunDeal plays deal number i of a series. Everything random in it (cards and
 // each bot) is seeded from seed and i only, so a deal is reproducible on its
-// own, whatever the number of deals or workers.
-func RunDeal(i int, seed int64, cfg bot.Config, names [3]string, keepLog bool, models [3]*bot.Model, review bool) DealResult {
+// own, whatever the number of deals or workers. A panic inside the deal is
+// recovered and reported as the result's Err, so that it cannot bring down a
+// worker goroutine (and with it the whole process).
+func RunDeal(i int, seed int64, cfg bot.Config, names [3]string, keepLog bool, models [3]*bot.Model, review bool) (st DealResult) {
+	defer func() {
+		if v := recover(); v != nil {
+			st.Err = fmt.Errorf("panic in deal %d: %v", i, v)
+		}
+	}()
 	base := seed*1000003 + int64(i)*7919
 	rng := rand.New(rand.NewSource(base))
 	var players [3]game.Player
@@ -57,7 +64,6 @@ func RunDeal(i int, seed int64, cfg bot.Config, names [3]string, keepLog bool, m
 		players[s] = bots[s]
 	}
 	d := &game.Deal{Players: players, Dealer: i % 3}
-	var st DealResult
 	d.Log = func(e game.Event) {
 		switch e.Kind {
 		case game.EvKontra:

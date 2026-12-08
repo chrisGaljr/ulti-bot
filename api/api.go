@@ -8,7 +8,7 @@
 //	POST /api/v1/sim           bot-only simulation (wire.SimRequest)
 //
 // Security is deliberately minimal for now (CORS allow-list, body size limit,
-// simulation size limit, concurrency limit). Authentication, rate limiting
+// simulation size limit, concurrency limit, per-request time limit). Authentication, rate limiting
 // and TLS are meant to be added in front of / around Handler later.
 package api
 
@@ -30,17 +30,20 @@ import (
 
 // Config configures the API.
 type Config struct {
-	Model          *bot.Model  // learned model (nil: none)
-	AllowedOrigins []string    // CORS origins; "*" allows any; empty: no CORS headers
-	MaxSimDeals    int         // largest simulation accepted (default 2000)
-	MaxBodyBytes   int64       // largest request body (default 1 MiB)
-	MaxConcurrent  int         // CPU-heavy requests running at once (default: CPUs)
-	Logger         *log.Logger // request log (nil: no logging)
+	Model          *bot.Model    // learned model (nil: none)
+	AllowedOrigins []string      // CORS origins; "*" allows any; empty: no CORS headers
+	MaxSimDeals    int           // largest simulation accepted (default 2000)
+	MaxSimLogs     int           // most deal logs one simulation may return (default 20)
+	MaxBodyBytes   int64         // largest request body (default 1 MiB)
+	MaxConcurrent  int           // CPU-heavy requests running at once (default: CPUs)
+	RequestTimeout time.Duration // time limit for a CPU-heavy request, queueing included (default 60s)
+	Logger         *log.Logger   // request log (nil: no logging)
 }
 
 type server struct {
-	cfg  Config
-	slot chan struct{} // semaphore for decisions and simulations
+	cfg        Config
+	slot       chan struct{} // semaphore for decisions and simulations
+	simWorkers int           // worker goroutines per simulation
 }
 
 // Handler returns the API's HTTP handler.
@@ -48,13 +51,22 @@ func Handler(cfg Config) http.Handler {
 	if cfg.MaxSimDeals <= 0 {
 		cfg.MaxSimDeals = 2000
 	}
+	if cfg.MaxSimLogs <= 0 {
+		cfg.MaxSimLogs = 20
+	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 1 << 20
 	}
 	if cfg.MaxConcurrent <= 0 {
 		cfg.MaxConcurrent = runtime.NumCPU()
 	}
-	s := &server{cfg: cfg, slot: make(chan struct{}, cfg.MaxConcurrent)}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = 60 * time.Second
+	}
+	// Share the CPUs among the simulations that may run at once, so that
+	// MaxConcurrent bounds the busy goroutines and not only the requests.
+	s := &server{cfg: cfg, slot: make(chan struct{}, cfg.MaxConcurrent),
+		simWorkers: max(1, runtime.NumCPU()/cfg.MaxConcurrent)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.health)
 	mux.HandleFunc("GET /api/v1/meta", s.meta)
@@ -81,13 +93,15 @@ func (s *server) decision(w http.ResponseWriter, r *http.Request) {
 	if !s.decode(w, r, &req) {
 		return
 	}
-	if !s.acquire(w, r) {
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.RequestTimeout)
+	defer cancel()
+	if !s.acquire(ctx, w) {
 		return
 	}
 	defer s.release()
 	resp, err := wire.Decide(req, s.cfg.Model)
 	if err != nil {
-		writeServiceError(w, err)
+		s.writeServiceError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -103,6 +117,11 @@ func (s *server) sim(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("at most %d deals can be simulated (n)", s.cfg.MaxSimDeals))
 		return
 	}
+	if p.Verbose > s.cfg.MaxSimLogs {
+		writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("at most %d deal logs can be returned (verbose)", s.cfg.MaxSimLogs))
+		return
+	}
+	p.Workers = s.simWorkers
 	if req.UseModel {
 		if s.cfg.Model == nil {
 			writeError(w, http.StatusBadRequest, "bad_request", "no learned model is loaded on the server")
@@ -110,13 +129,15 @@ func (s *server) sim(w http.ResponseWriter, r *http.Request) {
 		}
 		p.Model = s.cfg.Model
 	}
-	if !s.acquire(w, r) {
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.RequestTimeout)
+	defer cancel()
+	if !s.acquire(ctx, w) {
 		return
 	}
 	defer s.release()
-	rep, err := service.Simulate(r.Context(), p)
+	rep, err := service.Simulate(ctx, p)
 	if err != nil {
-		writeServiceError(w, err)
+		s.writeServiceError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, wire.NewSimResponse(rep))
@@ -145,12 +166,12 @@ func (s *server) decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
-// acquire waits for a free slot for CPU-heavy work.
-func (s *server) acquire(w http.ResponseWriter, r *http.Request) bool {
+// acquire waits for a free slot for CPU-heavy work, until ctx ends.
+func (s *server) acquire(ctx context.Context, w http.ResponseWriter) bool {
 	select {
 	case s.slot <- struct{}{}:
 		return true
-	case <-r.Context().Done():
+	case <-ctx.Done():
 		writeError(w, http.StatusServiceUnavailable, "busy", "the server is busy, try again")
 		return false
 	}
@@ -173,8 +194,9 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 
 // writeServiceError maps service errors to HTTP: game-rule violations are
 // 422 with the Hungarian (player-facing) message, malformed input is 400,
-// anything else 500 (English).
-func writeServiceError(w http.ResponseWriter, err error) {
+// a time-out 503, anything else 500 with a generic message (the error itself
+// is only logged, as it may expose internal details).
+func (s *server) writeServiceError(w http.ResponseWriter, r *http.Request, err error) {
 	var in *service.InputError
 	var rule *service.RuleError
 	switch {
@@ -182,10 +204,15 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "rule_violation", rule.Msg)
 	case errors.As(err, &in):
 		writeError(w, http.StatusBadRequest, "bad_request", in.Msg)
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusServiceUnavailable, "timeout", "the request took too long; try a smaller one")
+	case errors.Is(err, context.Canceled):
 		writeError(w, http.StatusServiceUnavailable, "canceled", "the request was canceled")
 	default:
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		if s.cfg.Logger != nil {
+			s.cfg.Logger.Printf("error: %s %s: %v", r.Method, r.URL.Path, err)
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "internal server error")
 	}
 }
 

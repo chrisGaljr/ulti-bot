@@ -2,11 +2,13 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"ulti/wire"
 )
@@ -86,6 +88,10 @@ func TestEndpoints(t *testing.T) {
 	if res.StatusCode != 400 {
 		t.Errorf("sim over limit: %d", res.StatusCode)
 	}
+	res, _ = do(t, h, "POST", "/api/v1/sim", `{"n":1,"verbose":21}`, nil)
+	if res.StatusCode != 400 {
+		t.Errorf("sim with too many logs: %d", res.StatusCode)
+	}
 	res, _ = do(t, h, "POST", "/api/v1/sim", `{"n":1,"use_model":true}`, nil)
 	if res.StatusCode != 400 {
 		t.Errorf("sim with missing model: %d", res.StatusCode)
@@ -113,5 +119,22 @@ func TestBodyLimit(t *testing.T) {
 	res, _ := do(t, h, "POST", "/api/v1/bot/decision", `{"decision":"`+strings.Repeat("x", 200)+`"}`, nil)
 	if res.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Errorf("got %d", res.StatusCode)
+	}
+}
+
+func TestTimeout(t *testing.T) {
+	h := Handler(Config{RequestTimeout: time.Nanosecond})
+	res, body := do(t, h, "POST", "/api/v1/sim", `{"n":2000}`, nil)
+	if e, _ := body["error"].(map[string]any); res.StatusCode != http.StatusServiceUnavailable || e["code"] == nil {
+		t.Errorf("got %d %v", res.StatusCode, body)
+	}
+}
+
+func TestInternalErrorIsGeneric(t *testing.T) {
+	s := &server{}
+	rec := httptest.NewRecorder()
+	s.writeServiceError(rec, httptest.NewRequest("POST", "/api/v1/sim", nil), errors.New("secret detail"))
+	if rec.Code != 500 || strings.Contains(rec.Body.String(), "secret") {
+		t.Errorf("got %d %s", rec.Code, rec.Body.String())
 	}
 }

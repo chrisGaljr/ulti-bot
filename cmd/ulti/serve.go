@@ -24,6 +24,7 @@ func serve(args []string) {
 	cors := fs.String("cors", "*", "allowed CORS origins, comma separated (\"*\" = any, \"\" = no CORS)")
 	maxSim := fs.Int("max-sim", 2000, "most deals one simulation request may ask for")
 	maxConc := fs.Int("max-concurrent", 0, "CPU-heavy requests computed at once (0 = number of CPUs)")
+	timeout := fs.Duration("timeout", 60*time.Second, "time limit for a decision or simulation request, queueing included")
 	fs.Parse(args)
 
 	var origins []string
@@ -37,11 +38,15 @@ func serve(args []string) {
 		Addr: *addr,
 		Handler: api.Handler(api.Config{
 			Model: loadModel(*modelPath), AllowedOrigins: origins, MaxSimDeals: *maxSim,
-			MaxConcurrent: *maxConc, Logger: logger,
+			MaxConcurrent: *maxConc, RequestTimeout: *timeout, Logger: logger,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		IdleTimeout:       2 * time.Minute,
+		// Counted from the end of the headers: reading the body (ReadTimeout),
+		// the request's own time limit, then 30s to write the response. A
+		// client that stops reading is cut off after that.
+		WriteTimeout: 30*time.Second + *timeout + 30*time.Second,
+		IdleTimeout:  2 * time.Minute,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
