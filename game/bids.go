@@ -17,6 +17,9 @@ const (
 )
 
 func (c Component) String() string {
+	if c >= NumComponents {
+		return "ismeretlen vállalás"
+	}
 	return [...]string{"parti", "40-100", "20-100", "4 ász", "ulti", "betli", "durchmars"}[c]
 }
 

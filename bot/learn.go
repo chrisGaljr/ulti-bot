@@ -282,12 +282,13 @@ func (m *Model) Save(path string) error {
 	return os.Rename(tmp, path)
 }
 
-// Summary describes what the model has learned, one line per entry.
+// Summary describes what the model has learned, one line per entry (for the
+// operator: English, with the game terms in Hungarian).
 func (m *Model) Summary() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := []string{fmt.Sprintf("Tanult leosztások: %d", m.Deals)}
-	out = append(out, "", "Licitcsaládok (n, becsült / tényleges átlag, szerencse, játék / licitérték, vesztett: ebből pech):")
+	out := []string{fmt.Sprintf("Deals learned: %d", m.Deals)}
+	out = append(out, "", "Bid families (n, expected / actual average, luck, play / bid value, lost: unlucky):")
 	keys := make([]int, 0, len(m.Families))
 	for k := range m.Families {
 		keys = append(keys, k)
@@ -295,10 +296,10 @@ func (m *Model) Summary() []string {
 	sort.Slice(keys, func(i, j int) bool { return m.Families[keys[i]].N > m.Families[keys[j]].N })
 	for _, k := range keys {
 		a := m.Families[k]
-		out = append(out, fmt.Sprintf("  %-38s n=%5.0f  %+6.2f / %+6.2f  szer. %+5.2f  játék %+5.2f  %3.0f: %3.0f",
+		out = append(out, fmt.Sprintf("  %-38s n=%5.0f  %+6.2f / %+6.2f  luck %+5.2f  play %+5.2f  %3.0f: %3.0f",
 			familyName(k), a.N, a.Exp/a.N, a.Act/a.N, a.Luck/a.N, a.Play/a.N, a.Losses, a.Unlucky))
 	}
-	out = append(out, "", "Licitek korrekciója (pont a felvevőnek):")
+	out = append(out, "", "Bid corrections (points for the bidder):")
 	ids := make([]int, 0, len(m.Bids))
 	for id := range m.Bids {
 		ids = append(ids, id)
@@ -306,10 +307,10 @@ func (m *Model) Summary() []string {
 	sort.Ints(ids)
 	for _, id := range ids {
 		b := game.BidByID(id)
-		out = append(out, fmt.Sprintf("  %-42s n=%5.0f  korrekció %+6.2f", b.Name, m.Bids[id].N, m.bidCorrection(b)))
+		out = append(out, fmt.Sprintf("  %-42s n=%5.0f  correction %+6.2f", b.Name, m.Bids[id].N, m.bidCorrection(b)))
 	}
-	out = append(out, "", "Valószínűség-kalibráció (n, becsült → tényleges, korrekció):")
-	for role, name := range []string{"felvevő", "védő"} {
+	out = append(out, "", "Probability calibration (n, estimated → actual, correction):")
+	for role, name := range []string{"bidder", "defender"} {
 		for c := game.Component(0); c < game.NumComponents; c++ {
 			a := m.Comps[role][c]
 			if a.N == 0 {
